@@ -10,6 +10,7 @@ import os
 import subprocess
 import sys
 import time
+import threading
 import urllib.request
 import urllib.parse
 import urllib.error
@@ -26,8 +27,9 @@ GATEWAY_IP = "192.168.8.1"
 LAN_INTERFACE = "br-lan"
 REQUEST_LOG_FILE = "/tmp/gatekeeper_requests.json"  # Persistent log for the night
 
-# Authenticated MACs with expiry times
-authenticated_macs = {}  # {mac: expiry_timestamp}
+# Network-wide access (single exemption for entire network)
+network_access_expiry = None  # timestamp when access expires, None = blocked
+network_access_granted_by = None  # MAC that requested access
 
 # Session storage (in-memory, cleared on restart)
 sessions = {}  # {session_id: {"mac": str, "ip": str, "history": [], "questions_asked": int}}
@@ -467,8 +469,12 @@ function sendMessage() {
                     var expiryStr = expiry.toLocaleTimeString('en-US', {hour: '2-digit', minute: '2-digit'});
                     addMessage('Access Granted for ' + data.duration + ' minutes!', 'approved');
                     addMessage(data.message, 'assistant');
-                    addMessage('Your internet access expires at ' + expiryStr + '. Tap Done when finished.', 'system');
+                    addMessage('Your internet access expires at ' + expiryStr + '. Redirecting...', 'system');
                     disableInput();
+                    // Redirect to success page after a short delay to show the messages
+                    setTimeout(function() {
+                        window.location.href = '/success';
+                    }, 2000);
                 } else if (data.status === 'denied') {
                     addMessage('Access Denied', 'denied');
                     addMessage(data.message, 'assistant');
@@ -673,74 +679,113 @@ def get_client_mac(ip):
     return None
 
 
-def grant_access(mac, duration_minutes):
-    """Grant internet access to a MAC address using iptables."""
-    global authenticated_macs
-    expiry = time.time() + (duration_minutes * 60)
-    authenticated_macs[mac] = expiry
+def enable_dns_hijacking():
+    """Enable DNS hijacking - all domains resolve to router IP for captive portal detection."""
+    log("Enabling DNS hijacking (all domains -> router IP)...")
+    try:
+        # Add wildcard DNS entry - all domains resolve to router IP
+        subprocess.run(["uci", "add_list", f"dhcp.@dnsmasq[0].address=/#/{GATEWAY_IP}"], check=False)
+        # Disable rebind protection (needed for wildcard DNS)
+        subprocess.run(["uci", "set", "dhcp.@dnsmasq[0].rebind_protection=0"], check=False)
+        subprocess.run(["uci", "commit", "dhcp"], check=False)
+        subprocess.run(["/etc/init.d/dnsmasq", "restart"], check=False)
+        log("DNS hijacking enabled")
+    except Exception as e:
+        log(f"Error enabling DNS hijacking: {e}")
+
+
+def disable_dns_hijacking():
+    """Disable DNS hijacking - restore normal DNS resolution."""
+    log("Disabling DNS hijacking (restoring normal DNS)...")
+    try:
+        # Remove wildcard DNS entry
+        subprocess.run(["uci", "del_list", f"dhcp.@dnsmasq[0].address=/#/{GATEWAY_IP}"], check=False)
+        # Re-enable rebind protection
+        subprocess.run(["uci", "set", "dhcp.@dnsmasq[0].rebind_protection=1"], check=False)
+        subprocess.run(["uci", "commit", "dhcp"], check=False)
+        subprocess.run(["/etc/init.d/dnsmasq", "restart"], check=False)
+        log("DNS hijacking disabled")
+    except Exception as e:
+        log(f"Error disabling DNS hijacking: {e}")
+
+
+def grant_network_access(duration_minutes, requesting_mac):
+    """Grant internet access to the ENTIRE network using iptables."""
+    global network_access_expiry, network_access_granted_by
+    network_access_expiry = time.time() + (duration_minutes * 60)
+    network_access_granted_by = requesting_mac
 
     try:
-        # 1. Remove any existing rules for this MAC first
+        # Remove the REJECT rule to allow all LAN traffic
         subprocess.run(["iptables", "-t", "filter", "-D", "FORWARD", "-i", LAN_INTERFACE,
-                       "-o", "eth0", "-m", "mac", "--mac-source", mac, "-j", "ACCEPT"],
+                       "-o", "eth0", "-j", "REJECT", "--reject-with", "icmp-port-unreachable"],
                       capture_output=True, check=False)
+
+        # Remove the HTTP redirect rule
         subprocess.run(["iptables", "-t", "nat", "-D", "PREROUTING", "-i", LAN_INTERFACE,
-                       "-m", "mac", "--mac-source", mac, "-j", "RETURN"],
+                       "-p", "tcp", "--dport", "80", "!", "-d", GATEWAY_IP,
+                       "-j", "REDIRECT", "--to-port", str(SERVER_PORT)],
                       capture_output=True, check=False)
 
-        # 2. Add NAT rule to skip HTTP redirect for this MAC (must be BEFORE the redirect rule)
-        subprocess.run(["iptables", "-t", "nat", "-I", "PREROUTING", "1", "-i", LAN_INTERFACE,
-                       "-m", "mac", "--mac-source", mac, "-j", "RETURN"],
-                      check=True)
+        # Restore normal DNS so authenticated users can browse properly
+        disable_dns_hijacking()
 
-        # 3. Add FORWARD rule to allow internet access for this MAC
-        subprocess.run(["iptables", "-t", "filter", "-I", "FORWARD", "1", "-i", LAN_INTERFACE,
-                       "-o", "eth0", "-m", "mac", "--mac-source", mac, "-j", "ACCEPT"],
-                      check=True)
-
-        log(f"Granted {duration_minutes}min access to {mac}")
+        log(f"Granted {duration_minutes}min NETWORK-WIDE access (requested by {requesting_mac})")
         return True
     except Exception as e:
-        log(f"Failed to grant access: {e}")
+        log(f"Failed to grant network access: {e}")
         return False
 
 
-def revoke_access(mac):
-    """Revoke internet access for a MAC address and kick from WiFi."""
-    global authenticated_macs
-    if mac in authenticated_macs:
-        del authenticated_macs[mac]
-    try:
-        # Remove NAT bypass rule
-        subprocess.run(["iptables", "-t", "nat", "-D", "PREROUTING", "-i", LAN_INTERFACE,
-                       "-m", "mac", "--mac-source", mac, "-j", "RETURN"],
-                      capture_output=True, check=False)
-        # Remove FORWARD allow rule
-        subprocess.run(["iptables", "-t", "filter", "-D", "FORWARD", "-i", LAN_INTERFACE,
-                       "-o", "eth0", "-m", "mac", "--mac-source", mac, "-j", "ACCEPT"],
-                      capture_output=True, check=False)
-        log(f"Revoked access for {mac}")
+def revoke_network_access():
+    """Revoke internet access for the entire network and kick all WiFi clients."""
+    global network_access_expiry, network_access_granted_by
 
-        # Kick client from WiFi to force reconnect and captive portal
-        log(f"Kicking {mac} from WiFi...")
+    if network_access_expiry is None:
+        return  # Already revoked
+
+    log(f"Revoking network-wide access (was granted to {network_access_granted_by})")
+    network_access_expiry = None
+    network_access_granted_by = None
+
+    try:
+        # Re-add the REJECT rule to block all LAN traffic
+        subprocess.run(["iptables", "-t", "filter", "-I", "FORWARD", "1", "-i", LAN_INTERFACE,
+                       "-o", "eth0", "-j", "REJECT", "--reject-with", "icmp-port-unreachable"],
+                      check=False)
+
+        # Re-add the HTTP redirect rule
+        subprocess.run(["iptables", "-t", "nat", "-I", "PREROUTING", "1", "-i", LAN_INTERFACE,
+                       "-p", "tcp", "--dport", "80", "!", "-d", GATEWAY_IP,
+                       "-j", "REDIRECT", "--to-port", str(SERVER_PORT)],
+                      check=False)
+
+        # Re-enable DNS hijacking for captive portal detection
+        enable_dns_hijacking()
+
+        # Flush connection tracking to kill existing connections
+        subprocess.run(["conntrack", "-F"], capture_output=True, check=False)
+
+        # Kick all WiFi clients to force reconnect and see captive portal
+        log("Kicking all WiFi clients...")
         kick_wifi_clients()
-    except Exception:
-        pass
+
+    except Exception as e:
+        log(f"Error revoking network access: {e}")
 
 
 def check_expired_sessions():
-    """Check and revoke expired sessions."""
-    global authenticated_macs
-    now = time.time()
-    expired = [mac for mac, expiry in authenticated_macs.items() if expiry < now]
-    for mac in expired:
-        revoke_access(mac)
+    """Check and revoke expired network access."""
+    global network_access_expiry
+    if network_access_expiry is not None and time.time() > network_access_expiry:
+        log("Network access has expired!")
+        revoke_network_access()
 
 
-def is_mac_authenticated(mac):
-    """Check if a MAC is currently authenticated."""
+def is_network_authenticated():
+    """Check if the network currently has access."""
     check_expired_sessions()
-    return mac in authenticated_macs
+    return network_access_expiry is not None
 
 
 class GatekeeperHandler(BaseHTTPRequestHandler):
@@ -768,12 +813,16 @@ class GatekeeperHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
-        """Handle GET requests - serve splash page."""
-        client_ip = self.client_address[0]
-        mac = get_client_mac(client_ip)
+        """Handle GET requests - serve splash page or success page."""
+        parsed = urllib.parse.urlparse(self.path)
 
-        # If already authenticated, redirect to success
-        if mac and is_mac_authenticated(mac):
+        # Success endpoint - returns page that tells OS captive portal is done
+        if parsed.path == "/success":
+            self.send_success_page()
+            return
+
+        # If network already has access, redirect to success
+        if is_network_authenticated():
             self.send_response(302)
             self.send_header("Location", "http://connectivitycheck.gstatic.com/generate_204")
             self.end_headers()
@@ -781,6 +830,41 @@ class GatekeeperHandler(BaseHTTPRequestHandler):
 
         # Serve splash page
         self.send_html(SPLASH_HTML)
+
+    def send_success_page(self):
+        """Send a success page that closes the captive portal on macOS/iOS."""
+        # This page should cause the captive portal assistant to close
+        success_html = """<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Success</title>
+<style>
+body {
+    font-family: -apple-system, BlinkMacSystemFont, sans-serif;
+    background: linear-gradient(135deg, #1a1a2e 0%, #16213e 100%);
+    min-height: 100vh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: #fff;
+    text-align: center;
+}
+.container { padding: 40px; }
+h1 { color: #2ed573; margin-bottom: 20px; }
+p { color: #a0a0a0; }
+</style>
+</head>
+<body>
+<div class="container">
+<h1>Connected!</h1>
+<p>You now have internet access.</p>
+<p>You can close this window.</p>
+</div>
+</body>
+</html>"""
+        self.send_html(success_html)
 
     def do_POST(self):
         """Handle POST requests - chat API."""
@@ -883,14 +967,14 @@ class GatekeeperHandler(BaseHTTPRequestHandler):
             mac_addr = session["mac"]
             duration = min(response.get("duration", 10), 120)
 
-            if mac_addr and grant_access(mac_addr, duration):
+            if grant_network_access(duration, mac_addr):
                 response["granted"] = True
-                log(f"Access approved for {mac_addr}: {duration} minutes")
+                log(f"Network access approved (requested by {mac_addr}): {duration} minutes")
                 # Log to persistent request log
                 first_message = session["history"][0]["content"] if session["history"] else "Unknown"
                 add_request_to_log(mac_addr, first_message, "approved", duration)
             else:
-                log(f"Failed to grant access for MAC={mac_addr}")
+                log(f"Failed to grant network access")
                 response = {"status": "error", "message": "Failed to grant access. Please try again."}
 
         elif response.get("status") == "denied":
@@ -930,6 +1014,9 @@ def setup_firewall():
     subprocess.run(["iptables", "-t", "filter", "-I", "FORWARD", "1", "-i", LAN_INTERFACE,
                    "-o", "eth0", "-j", "REJECT", "--reject-with", "icmp-port-unreachable"], check=False)
 
+    # Enable DNS hijacking for iOS/Android captive portal detection
+    enable_dns_hijacking()
+
     # Flush connection tracking to kill existing connections
     subprocess.run(["conntrack", "-F"], capture_output=True, check=False)
 
@@ -938,7 +1025,13 @@ def setup_firewall():
 
 def teardown_firewall():
     """Remove iptables rules."""
+    global network_access_expiry, network_access_granted_by
     log("Removing firewall rules...")
+
+    # Reset network access state
+    network_access_expiry = None
+    network_access_granted_by = None
+
     # Remove HTTP redirect
     subprocess.run(["iptables", "-t", "nat", "-D", "PREROUTING", "-i", LAN_INTERFACE,
                    "-p", "tcp", "--dport", "80", "!", "-d", GATEWAY_IP,
@@ -948,11 +1041,10 @@ def teardown_firewall():
     subprocess.run(["iptables", "-t", "filter", "-D", "FORWARD", "-i", LAN_INTERFACE,
                    "-o", "eth0", "-j", "REJECT", "--reject-with", "icmp-port-unreachable"],
                   capture_output=True, check=False)
-    # Remove any per-MAC allow rules
-    for mac in list(authenticated_macs.keys()):
-        subprocess.run(["iptables", "-t", "filter", "-D", "FORWARD", "-i", LAN_INTERFACE,
-                       "-o", "eth0", "-m", "mac", "--mac-source", mac, "-j", "ACCEPT"],
-                      capture_output=True, check=False)
+
+    # Disable DNS hijacking
+    disable_dns_hijacking()
+
     log("Firewall rules removed")
 
 
@@ -974,8 +1066,23 @@ def disable_gatekeeper():
     log("Gatekeeper mode disabled - internet access is open")
 
 
+def expiry_checker_thread():
+    """Background thread that checks for expired sessions every 30 seconds."""
+    log("Starting expiry checker thread")
+    while True:
+        time.sleep(30)
+        try:
+            check_expired_sessions()
+        except Exception as e:
+            log(f"Error in expiry checker: {e}")
+
+
 def run_server():
     """Run the HTTP server."""
+    # Start background thread for expiry checking
+    expiry_thread = threading.Thread(target=expiry_checker_thread, daemon=True)
+    expiry_thread.start()
+
     server = HTTPServer(("0.0.0.0", SERVER_PORT), GatekeeperHandler)
     log(f"Gatekeeper server running on port {SERVER_PORT}")
     try:
