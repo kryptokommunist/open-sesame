@@ -413,6 +413,8 @@ IKEA_LIGHT_KEYWORDS = (
     "TVARDRAG",
     "TRETAKT",
     "INSPELNING",
+    "GRILLPLATS",
+    "TOFSMYGGA",
 )
 
 
@@ -3186,8 +3188,9 @@ body {
       </div>
       <button class="btn green" style="width:100%;margin-bottom:8px" id="permitBtn" onclick="startPermit()">Start Pairing (180s)</button>
       <div style="display:flex;gap:7px;flex-wrap:wrap;margin-bottom:12px">
-        <button class="btn ghost" style="flex:1" onclick="startKajplatsPacer(12)" title="Opens pairing + guides 1-second manual switch flips (6x reset + 12x Zigbee)">KAJPLATS 6&times;+12&times; Pacer</button>
-        <button class="btn ghost" style="flex:1" onclick="startKajplatsPacer(15)" title="For clear filament KAJPLATS bulbs requiring 15 cycles">KAJPLATS 6&times;+15&times; (Clear)</button>
+        <button class="btn ghost" style="flex:1" onclick="startKajplatsPacer(12)" title="Matter bulbs (KAJPLATS): 6x reset + 12x switch to hidden Zigbee mode">KAJPLATS 6&times;+12&times;</button>
+        <button class="btn ghost" style="flex:1" onclick="startKajplatsPacer(15)" title="Clear filament KAJPLATS bulbs: 6x reset + 15x switch to hidden Zigbee mode">KAJPLATS 6&times;+15&times; (Clear)</button>
+        <button class="btn ghost" style="flex:1" onclick="startKajplatsPacer(0)" title="Classic Zigbee bulbs (TRÅDFRI / ORMANÄS / STOFTMOLN): 6x reset &amp; pair">TRÅDFRI 6&times; Pacer</button>
       </div>
       <div id="plugCyclerRow" style="display:none;margin-bottom:12px;gap:6px;align-items:center;flex-wrap:wrap;font-size:0.78rem;color:#cbd5e1">
         <span>Auto-cycle via smart plug:</span>
@@ -3308,9 +3311,9 @@ async function startKajplatsPacer(zbCycles) {
   for (let i = 1; i <= 6; i++) {
     if (pacerAbort) return;
     box.className = 'pacer-box pacer-on';
-    ph.textContent = 'Step 1/2 · Factory Reset (' + i + '/6)';
-    act.textContent = i < 6 ? 'SWITCH ON (1.0s)' : 'SWITCH ON — Wait for reset flash';
-    playTick(740, 90);
+    ph.textContent = (zbCycles > 0 ? 'Step 1/2 · Factory Reset (' : 'Zigbee Reset & Pair (') + i + '/6)';
+    act.textContent = i < 6 ? 'SWITCH ON (1.0s)' : (zbCycles > 0 ? 'SWITCH ON — Wait for reset flash' : 'LEAVE ON! Bulb pulses & joins Zigbee');
+    playTick(i < 6 || zbCycles > 0 ? 740 : 980, i < 6 || zbCycles > 0 ? 90 : 220);
     if (i < 6) {
       await sleepMs(1000);
       if (pacerAbort) return;
@@ -3318,7 +3321,7 @@ async function startKajplatsPacer(zbCycles) {
       act.textContent = 'SWITCH OFF (1.0s)';
       playTick(330, 80);
       await sleepMs(1000);
-    } else {
+    } else if (zbCycles > 0) {
       for (let w = 5; w >= 1; w--) {
         if (pacerAbort) return;
         act.textContent = 'Leave ON · Resetting (' + w + 's)...';
@@ -3326,26 +3329,28 @@ async function startKajplatsPacer(zbCycles) {
       }
     }
   }
-  if (pacerAbort) return;
-  box.className = 'pacer-box pacer-off';
-  ph.textContent = 'Preparing Step 2/2 (Hidden Zigbee Mode)...';
-  act.textContent = 'SWITCH OFF (1.5s)';
-  playTick(330, 90);
-  await sleepMs(1500);
-
-  for (let i = 1; i <= zbCycles; i++) {
+  if (zbCycles > 0) {
     if (pacerAbort) return;
-    box.className = 'pacer-box pacer-on';
-    ph.textContent = 'Step 2/2 · Zigbee Mode (' + i + '/' + zbCycles + ')';
-    act.textContent = i < zbCycles ? 'SWITCH ON (1.0s)' : 'LEAVE ON! Bulb flashes cool white & joins';
-    playTick(i < zbCycles ? 740 : 980, i < zbCycles ? 90 : 220);
-    if (i < zbCycles) {
-      await sleepMs(1000);
+    box.className = 'pacer-box pacer-off';
+    ph.textContent = 'Preparing Step 2/2 (Hidden Zigbee Mode)...';
+    act.textContent = 'SWITCH OFF (1.5s)';
+    playTick(330, 90);
+    await sleepMs(1500);
+
+    for (let i = 1; i <= zbCycles; i++) {
       if (pacerAbort) return;
-      box.className = 'pacer-box pacer-off';
-      act.textContent = 'SWITCH OFF (1.0s)';
-      playTick(330, 80);
-      await sleepMs(1000);
+      box.className = 'pacer-box pacer-on';
+      ph.textContent = 'Step 2/2 · Zigbee Mode (' + i + '/' + zbCycles + ')';
+      act.textContent = i < zbCycles ? 'SWITCH ON (1.0s)' : 'LEAVE ON! Bulb flashes cool white & joins';
+      playTick(i < zbCycles ? 740 : 980, i < zbCycles ? 90 : 220);
+      if (i < zbCycles) {
+        await sleepMs(1000);
+        if (pacerAbort) return;
+        box.className = 'pacer-box pacer-off';
+        act.textContent = 'SWITCH OFF (1.0s)';
+        playTick(330, 80);
+        await sleepMs(1000);
+      }
     }
   }
   for (let w = 0; w < 20; w++) {
