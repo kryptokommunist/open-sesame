@@ -79,16 +79,21 @@ Both features have configurable durations (15 min to end-of-day).
 ## Project Structure
 
 ```
-smart_router/
+open-sesame/
 ├── README.md                 # This file
-├── ROUTER_SETUP.md           # Reproducible setup instructions
-├── CLAUDE.md                 # Development context
-├── gatekeeper.py             # Main Python server (~3300 lines)
+├── ROUTER_SETUP.md           # Gatekeeper setup instructions
+├── ZIGBEE_SETUP.md           # Zigbee 3.0 + Apple HomeKit bridge setup & pairing guide
+├── Claude.md                 # Development context
+├── gatekeeper.py             # Captive portal & Gemini AI server
+├── zigbee_homekit.py         # Zigbee -> Apple HomeKit bridge, Circadian & Sunrise server
 ├── logo.png                  # Project logo
 ├── config/
 │   └── gatekeeper.secrets.example  # API key file format
+├── scripts/
+│   └── backup_zigbee.sh      # Atomic online Zigbee + HomeKit backup/restore
 └── init.d/
-    └── gatekeeper            # OpenWrt startup script
+    ├── gatekeeper            # Gatekeeper OpenWrt startup script
+    └── zigbee-homekit        # Zigbee + HomeKit OpenWrt startup script
 ```
 
 ### Data Files (on router)
@@ -236,6 +241,16 @@ Default blocked sites: YouTube, Instagram, Twitter/X, Telegram, ZDF
 ### Customizing Blocked Sites
 
 Visit `/settings` to add or remove domains. Both the domain and its `www.` variant are handled automatically.
+
+## Zigbee & Apple HomeKit Smart Lighting Bridge
+
+The router also runs a standalone local Zigbee 3.0 coordinator (`bellows` + `zigpy` via a SONOFF Dongle Plus MG24) and Apple HomeKit bridge (`HAP-python`) in [`zigbee_homekit.py`](ZIGBEE_SETUP.md) — remaining 100% available over local Wi-Fi even during nighttime internet lockdowns:
+
+- **IKEA Smart Lights & Drivers**: Supports **KAJPLATS** bulbs (`WS` & `CWS` via hidden Zigbee mode with built-in `6×+12×/15×` switch pacer and `ForceOnLight` firmware fix), **TRÅDFRI** bulbs & wireless LED drivers, **ORMANÄS**, **VARMBLIXT**, and **STOFTMOLN**
+- **IKEA Remotes**: Supports **BILRESA** (`E2489` / `E2490` in hidden Zigbee mode), **RODRET**, and **STYRBAR**
+- **Circadian Lighting & Sunrise Alarm**: Solar-curve adaptive brightness & color temperature (`2200K–4800K`), Sleep Mode, and perceptual S-curve Sunrise Wake-Up Light synced with Apple Home switches
+
+See [`ZIGBEE_SETUP.md`](ZIGBEE_SETUP.md) for architecture, pairing instructions, `:8088` web dashboard, and atomic backup/restore.
 
 ## Blog Post
 
