@@ -4,7 +4,7 @@
 - **Device:** GL.iNet GL-MT3000 (OpenWrt 21.02/4.x based)
 - **Architecture:** aarch64_cortex-a53
 - **IP Address:** 192.168.0.2 (WAN side) / 192.168.8.1 (LAN side)
-- **Access Method:** SSH as `root@192.168.0.2` (pw: root pw is: <ROUTER_SSH_PASSWORD> )
+- **Access Method:** SSH as `root@192.168.0.2` (use SSH key or local `$ROUTER_SSH_PASSWORD`, never commit credentials)
 
 ## Critical Constraints
 - **Low Storage:** The router has limited flash. Always check `df -h` before installing packages. Use `/tmp` for temporary files.
