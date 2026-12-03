@@ -1,6 +1,6 @@
 # Zigbee & Apple HomeKit Bridge Setup (GL-MT3000)
 
-Standalone Zigbee 3.0 coordinator and Apple HomeKit (`HAP-python`) bridge running directly on the **GL.iNet Beryl AX (GL-MT3000)** with a **SONOFF Dongle Plus MG24** (`ZBDongle-PMG24`) and **IKEA TRÅDFRI Wireless Drivers**.
+Standalone Zigbee 3.0 coordinator and Apple HomeKit (`HAP-python`) bridge running directly on the **GL.iNet Beryl AX (GL-MT3000)** with a **SONOFF Dongle Plus MG24** (`ZBDongle-PMG24`), supporting **IKEA KAJPLATS** bulbs (WS & CWS), **IKEA TRÅDFRI** bulbs & Wireless Drivers, **ORMANÄS / VARMBLIXT / STOFTMOLN**, and **BILRESA / RODRET / STYRBAR** remotes.
 
 No external server, Raspberry Pi, Homebridge, or Apple TV / HomePod is required for local Wi-Fi Apple Home & Siri control.
 
@@ -48,16 +48,34 @@ No external server, Raspberry Pi, Homebridge, or Apple TV / HomePod is required 
 
 ---
 
-## Pairing IKEA TRÅDFRI Wireless Drivers & BILRESA Remotes
+## Pairing IKEA Smart Lights (KAJPLATS, TRÅDFRI) & BILRESA Remotes
 
-### 1. Pair TRÅDFRI Wireless Drivers (Wardrobe & Kitchen)
+### 1. Pair IKEA KAJPLATS Smart Bulbs (Hidden Zigbee Mode)
+Out of the box, **KAJPLATS** bulbs default to Matter-over-Thread. Like BILRESA, they include a hidden Zigbee mode (used by Home Assistant ZHA & Zigbee2MQTT) so they pair directly with the Sonoff Zigbee coordinator without a Thread Border Router:
+
+1. Open the dashboard (`http://192.168.8.1:8088` or `http://192.168.0.2:8088`).
+2. Click **KAJPLATS 6×+12× Pacer** (or **6×+15× (Clear)** for clear-glass filament variants like `LED2401G5` / `LED2411G3` / `LED2402C3`) — this automatically opens Zigbee pairing and paces each 1-second switch flip visually and audibly:
+   - **Step 1 (Factory Reset — 6×):** Turn the lamp **ON (~1s) / OFF (~1s) 6 times**, leaving it **ON** on the 6th cycle for ~5 seconds until it flashes warm white. *(Important: cycles only count if power is cut within <2s of turning on!)*
+   - **Step 2 (Hidden Zigbee Mode — 12× or 15×):** Turn **OFF** for ~1.5s, then toggle **ON (~1s) / OFF (~1s) 12 times** (or **15 times** on clear bulbs), leaving it **ON** on the final cycle.
+   - *(Tip: If the lamp is plugged into a paired Zigbee smart plug, select the plug in the dashboard and click **Auto 6+12×** to run the sequence automatically.)*
+3. The bulb flashes **cool white** and joins within ~10–20 seconds:
+   - **White Spectrum (`WS`)** bulbs expose **Brightness + Warm/Cool Color Temperature (`2200K–6500K`)** in Apple Home & Circadian Lighting.
+   - **Color & White Spectrum (`CWS`)** bulbs expose **Brightness + Color Wheel (`Hue`/`Saturation`) + Color Temperature (`1800K–6500K`)** in Apple Home.
+   - Includes Home Assistant ZHA's `ForceOnLight` quirk for KAJPLATS firmware `1.1.20` and empty-attribute ZCL fingerprinting (`model=""` / `LED Light0x07C2`).
+
+### 2. Pair Classic IKEA Zigbee Bulbs & Lamps (TRÅDFRI, ORMANÄS, STOFTMOLN, PILSKOTT)
+1. Click **Start Pairing (180s)** on the dashboard.
+2. Power-cycle the lamp **6 times** (~1s ON / ~1s OFF), leaving it **ON** on the 6th cycle until the light pulses.
+3. It appears automatically under **Paired Lights** and in Apple Home.
+
+### 3. Pair TRÅDFRI Wireless Drivers (Wardrobe & Kitchen)
 1. Open the dashboard (`http://192.168.8.1:8088` or `http://192.168.0.2:8088`).
 2. Click **Start Pairing (180s)**.
 3. On your powered **IKEA TRÅDFRI Wireless Driver**, insert a paperclip into the tiny **Reset pinhole** and hold for **~5 seconds** until the connected LEDs pulse or flash.
 4. Wait ~10–20 seconds — the driver will appear under **Paired Lights** automatically.
 5. Click **Blink** to verify which physical driver it is, and click **Rename** to name them (e.g., `Wardrobe Lights` and `Kitchen Lights`).
 
-### 2. Pair IKEA BILRESA Dual-Switch (`E2489` / `09B9`) in Hidden Zigbee Mode
+### 4. Pair IKEA BILRESA Dual-Switch (`E2489` / `09B9`) in Hidden Zigbee Mode
 Out of the box, BILRESA defaults to Matter-over-Thread. Use IKEA's hidden Zigbee sequence so it joins the Sonoff coordinator directly:
 1. Click **Start Pairing (180s)** on the dashboard and keep the BILRESA near the Sonoff dongle.
 2. Remove the battery cover to expose the middle **pairing button**:
