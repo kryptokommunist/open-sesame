@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Standalone Zigbee -> Apple HomeKit Bridge for GL-MT3000 (Beryl AX)
-Bridges IKEA TRADFRI Wireless Drivers (and other Zigbee lights) via a
+Bridges IKEA TRADFRI Wireless Drivers and IKEA BILRESA / TRADFRI remotes via a
 SONOFF Zigbee USB Dongle directly to Apple HomeKit (HAP-python) + a local Web UI.
 """
 
@@ -26,7 +26,8 @@ from zeroconf import InterfaceChoice
 
 import zigpy.types as t
 from bellows.zigbee.application import ControllerApplication
-from zigpy.zcl.clusters.general import Identify, LevelControl, OnOff
+from zigpy.zcl import foundation
+from zigpy.zcl.clusters.general import Identify, LevelControl, OnOff, PowerConfiguration, Scenes
 
 from pyhap.accessory import Accessory, Bridge
 from pyhap.accessory_driver import AccessoryDriver
@@ -45,6 +46,9 @@ SERIAL_PORT_ENV = os.environ.get("ZIGBEE_SERIAL_PORT", "")
 SERIAL_BAUDRATE = int(os.environ.get("ZIGBEE_BAUDRATE", "115200"))
 ZIGBEE_CHANNEL = int(os.environ.get("ZIGBEE_CHANNEL", "15"))
 
+# IKEA BILRESA (E2489 / 09B9) broadcasts ZCL commands to hardcoded multicast Group 21658 (0x549A)
+BILRESA_DEFAULT_GROUPS = (0, 21658)
+
 HAP_PORT = int(os.environ.get("HAP_PORT", "51826"))
 HAP_PINCODE = os.environ.get("HAP_PINCODE", "384-92-615").encode("ascii")
 BRIDGE_NAME = os.environ.get("BRIDGE_NAME", "Beryl Lights")
@@ -56,7 +60,6 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
 logger = logging.getLogger("zigbee-homekit")
-# Keep chatty low-level frame logs quiet unless debugging
 logging.getLogger("bellows.ezsp").setLevel(logging.WARNING)
 logging.getLogger("bellows.uart").setLevel(logging.WARNING)
 logging.getLogger("zigpy").setLevel(logging.INFO)
@@ -77,7 +80,6 @@ def detect_serial_port() -> str:
         tty_name = os.path.basename(tty_sys)
         dev_path = f"/dev/{tty_name}"
         real = os.path.realpath(tty_sys)
-        # Walk up sysfs to check USB idVendor (10c4 = Silicon Labs CP210x used by Sonoff)
         cur = real
         for _ in range(5):
             vendor_file = os.path.join(cur, "idVendor")
@@ -162,8 +164,8 @@ class DeviceMetadataStore:
         except Exception as exc:
             logger.error("Failed saving %s: %s", self.path, exc)
 
-    def ensure_device(self, key: str, default_name: str) -> dict[str, Any]:
-        if key not in self.data:
+    def ensure_light(self, key: str, default_name: str) -> dict[str, Any]:
+        if key not in self.data or "aid" not in self.data[key]:
             used_aids = {
                 int(v["aid"])
                 for v in self.data.values()
@@ -173,10 +175,23 @@ class DeviceMetadataStore:
             while aid in used_aids or aid == 7:
                 aid += 1
             self.data[key] = {
+                "kind": "light",
                 "aid": aid,
                 "name": default_name,
                 "last_on": False,
                 "last_brightness": 100,
+            }
+            self.save()
+        return self.data[key]
+
+    def ensure_remote(self, key: str, default_name: str) -> dict[str, Any]:
+        if key not in self.data or self.data[key].get("kind") != "remote":
+            self.data[key] = {
+                "kind": "remote",
+                "name": default_name,
+                "single_target": "all",
+                "double_on_target": "auto_1",
+                "double_off_target": "auto_2",
             }
             self.save()
         return self.data[key]
@@ -188,7 +203,7 @@ class DeviceMetadataStore:
 
 
 # ---------------------------------------------------------------------------
-# HomeKit Lightbulb Accessory Mapped to a Zigbee Endpoint
+# HomeKit Lightbulb Accessory Mapped to a Zigbee Light / Driver Endpoint
 # ---------------------------------------------------------------------------
 
 
@@ -260,20 +275,17 @@ class ZigbeeLightAccessory(Accessory):
                 setter_callback=self._hk_set_brightness,
             )
 
-        # Debounce state so simultaneous HomeKit On + Brightness writes merge cleanly
         self._pending_on: bool | None = None
         self._pending_brightness: int | None = None
         self._flush_task: asyncio.Task[None] | None = None
         self._cmd_lock = asyncio.Lock()
 
-        # Attach ZCL attribute listeners
         if self.on_off_cluster is not None:
             self.on_off_cluster.add_listener(ClusterAttrListener(self, "on_off"))
         if self.level_cluster is not None:
             self.level_cluster.add_listener(ClusterAttrListener(self, "level"))
 
     def rebind_endpoint(self, device: Any, endpoint: Any) -> None:
-        """Refresh zigpy references if device re-joins or re-interviews."""
         self.zigpy_device = device
         self.endpoint = endpoint
         self.on_off_cluster = endpoint.in_clusters.get(OnOff.cluster_id)
@@ -309,6 +321,7 @@ class ZigbeeLightAccessory(Accessory):
         *,
         on: bool | None = None,
         brightness: int | None = None,
+        transition_ds: int = 3,
         notify_hk: bool = True,
     ) -> None:
         """Send ZCL command to the IKEA driver and sync state."""
@@ -323,7 +336,7 @@ class ZigbeeLightAccessory(Accessory):
                     zb_level = max(1, min(254, round(bri * 254 / 100)))
                     await self.level_cluster.move_to_level_with_on_off(
                         level=zb_level,
-                        transition_time=3,
+                        transition_time=transition_ds,
                     )
                     self.is_on = True
                     self.brightness = bri
@@ -422,7 +435,6 @@ class ZigbeeLightAccessory(Accessory):
             logger.info("Initial poll deferred for %s (offline or sleeping): %s", self.display_name, exc)
 
     async def identify_blink(self) -> None:
-        """Blink the connected IKEA lights so the user can identify the driver."""
         if self.identify_cluster is not None:
             try:
                 await self.identify_cluster.identify(identify_time=4)
@@ -454,6 +466,105 @@ class ZigbeeLightAccessory(Accessory):
 
 
 # ---------------------------------------------------------------------------
+# Zigbee Remote Control Wrapper (IKEA BILRESA E2489 / 09B9 & TRADFRI Remotes)
+# ---------------------------------------------------------------------------
+
+
+class ZigbeeRemoteDevice:
+    """Tracks a paired Zigbee switch/remote and maps single/double/hold presses."""
+
+    def __init__(
+        self,
+        controller: "ZigbeeHomeKitController",
+        key: str,
+        device: Any,
+        meta: dict[str, Any],
+    ) -> None:
+        self.controller = controller
+        self.key = key
+        self.zigpy_device = device
+        self.ieee_str = str(device.ieee)
+        self.name: str = meta.get("name") or f"IKEA Remote {self.ieee_str[-5:]}"
+        self.single_target: str = meta.get("single_target", "all")
+        self.double_on_target: str = meta.get("double_on_target", "auto_1")
+        self.double_off_target: str = meta.get("double_off_target", "auto_2")
+        self.last_action: str | None = None
+        self.last_action_time: str | None = None
+        self._dim_task: asyncio.Task[None] | None = None
+
+    async def configure_remote(self) -> None:
+        """Best-effort bind output clusters to coordinator while remote is awake."""
+        for ep_id, ep in sorted(self.zigpy_device.endpoints.items()):
+            if ep_id in (0, 242):
+                continue
+            for cid in (OnOff.cluster_id, LevelControl.cluster_id, Scenes.cluster_id):
+                out_cl = ep.out_clusters.get(cid)
+                if out_cl is not None:
+                    try:
+                        await out_cl.bind()
+                    except Exception:
+                        pass
+            pwr = ep.in_clusters.get(PowerConfiguration.cluster_id)
+            if pwr is not None:
+                try:
+                    await pwr.bind()
+                except Exception:
+                    pass
+
+    def stop_dimming(self) -> None:
+        if self._dim_task is not None and not self._dim_task.done():
+            self._dim_task.cancel()
+        self._dim_task = None
+
+    def start_dimming(self, direction: int) -> None:
+        """direction: +1 for dim up, -1 for dim down."""
+        self.stop_dimming()
+        self._dim_task = self.controller.loop.create_task(self._dim_loop(direction))
+
+    async def _dim_loop(self, direction: int) -> None:
+        try:
+            targets = self.controller.resolve_target_lights(self.single_target)
+            if not targets:
+                return
+            # Prefer dimming whichever lights in the target set are currently ON;
+            # if all are OFF and user holds UP, start them at 12% and ramp up.
+            active = [l for l in targets if l.is_on and l.has_brightness]
+            if not active:
+                if direction > 0:
+                    active = [l for l in targets if l.has_brightness]
+                    for l in active:
+                        l.brightness = 5
+                else:
+                    return
+            for _ in range(14):
+                coros = []
+                for l in active:
+                    next_bri = max(3, min(100, l.brightness + (14 * direction)))
+                    coros.append(l.apply_state(brightness=next_bri, transition_ds=3, notify_hk=True))
+                await asyncio.gather(*coros, return_exceptions=True)
+                await asyncio.sleep(0.32)
+        except asyncio.CancelledError:
+            return
+
+    def to_dict(self) -> dict[str, Any]:
+        model_raw = str(getattr(self.zigpy_device, "model", None) or "Remote")
+        model_display = "BILRESA Dual-Switch (09B9)" if model_raw == "09B9" else model_raw
+        return {
+            "key": self.key,
+            "ieee": self.ieee_str,
+            "name": self.name,
+            "manufacturer": str(getattr(self.zigpy_device, "manufacturer", None) or "IKEA"),
+            "model": model_display,
+            "single_target": self.single_target,
+            "double_on_target": self.double_on_target,
+            "double_off_target": self.double_off_target,
+            "last_action": self.last_action,
+            "last_action_time": self.last_action_time,
+            "lqi": getattr(self.zigpy_device, "lqi", None),
+        }
+
+
+# ---------------------------------------------------------------------------
 # Main Zigbee + HomeKit + Web UI Controller
 # ---------------------------------------------------------------------------
 
@@ -475,6 +586,17 @@ class ZigpyAppListener:
             new,
         )
         self.controller.loop.create_task(self.controller.register_zigbee_device(device, is_new=new))
+
+    def handle_message(
+        self,
+        device: Any,
+        profile: int,
+        cluster: int,
+        src_ep: int,
+        dst_ep: int,
+        message: bytes,
+    ) -> None:
+        self.controller.handle_raw_zcl_message(device, cluster, src_ep, message)
 
     def device_left(self, device: Any) -> None:
         logger.info("Zigbee device left network: %s", device.ieee)
@@ -499,6 +621,8 @@ class ZigbeeHomeKitController:
         self.web_runner: web.AppRunner | None = None
 
         self.lights: dict[str, ZigbeeLightAccessory] = {}
+        self.remotes: dict[str, ZigbeeRemoteDevice] = {}
+        self._dedup_tsn: dict[tuple[str, int, int], float] = {}
         self.permit_join_until: float = 0.0
         self.radio_ready: bool = False
         self.radio_error: str | None = None
@@ -516,16 +640,10 @@ class ZigbeeHomeKitController:
         del self.events[25:]
 
     async def start(self) -> None:
-        # 1. Start Web UI immediately so status/QR are reachable even while radio boots
         await self._start_web_server()
-
-        # 2. Initialize Zigbee radio (before HomeKit starts so existing lights preload!)
         await self._start_zigbee()
-
-        # 3. Initialize & advertise Apple HomeKit Bridge
         await self._start_homekit()
 
-        # 4. Poll existing lights in background
         for light in list(self.lights.values()):
             self.loop.create_task(light.configure_and_poll())
 
@@ -557,6 +675,14 @@ class ZigbeeHomeKitController:
                     start_radio=True,
                 )
                 self.zb_app.add_listener(ZigpyAppListener(self))
+
+                # Subscribe coordinator to BILRESA hardcoded multicast group 21658 (0x549A) + 0
+                for gid in BILRESA_DEFAULT_GROUPS:
+                    try:
+                        await self.zb_app.subscribe_to_multicast_group(t.Group(gid), endpoint_id=1)
+                    except Exception as exc:
+                        logger.debug("Multicast group %d subscribe note: %s", gid, exc)
+
                 self.radio_ready = True
                 self.radio_error = None
                 net = self.zb_app.state.network_info
@@ -595,10 +721,9 @@ class ZigbeeHomeKitController:
             manufacturer="GL.iNet + Sonoff",
             model="GL-MT3000 Zigbee Bridge",
             serial_number="MT3000-MG24",
-            firmware_revision="1.0.0",
+            firmware_revision="1.1.0",
         )
 
-        # Preload any already-paired Zigbee lights before starting driver
         if self.zb_app is not None:
             for dev in list(self.zb_app.devices.values()):
                 if dev.nwk == 0x0000:
@@ -625,62 +750,234 @@ class ZigbeeHomeKitController:
         is_new: bool = False,
         notify_mdns: bool = True,
     ) -> None:
-        """Create/update HomeKit Lightbulb accessories for a Zigbee device."""
+        """Classify and register a Zigbee device as either a Light or a Remote."""
         if getattr(device, "nwk", 0) == 0x0000:
             return
         if self.hk_driver is None or self.hk_bridge is None:
             return
 
-        added_any = False
         light_eps = [
             ep
             for ep_id, ep in sorted(device.endpoints.items())
             if ep_id not in (0, 242) and OnOff.cluster_id in getattr(ep, "in_clusters", {})
         ]
 
-        if not light_eps:
-            logger.info("Device %s (%s) has no OnOff light endpoints.", device.ieee, getattr(device, "model", "?"))
+        if light_eps:
+            added_any = False
+            for idx, ep in enumerate(light_eps):
+                key = f"{device.ieee}:{ep.endpoint_id}"
+                if key in self.lights:
+                    acc = self.lights[key]
+                    acc.rebind_endpoint(device, ep)
+                    self.loop.create_task(acc.configure_and_poll())
+                    continue
+
+                model_hint = str(getattr(device, "model", "") or "").strip()
+                light_num = len(self.lights) + 1
+                if "TRADFRI" in model_hint.upper() or "ICPSHC" in model_hint.upper():
+                    default_name = f"IKEA Light {light_num}"
+                elif model_hint:
+                    default_name = f"{model_hint[:20]} {light_num}"
+                else:
+                    default_name = f"Smart Light {light_num}"
+                if len(light_eps) > 1:
+                    default_name = f"{default_name} ({idx + 1})"
+
+                meta = self.store.ensure_light(key, default_name)
+                acc = ZigbeeLightAccessory(
+                    self.hk_driver,
+                    self,
+                    key,
+                    device,
+                    ep,
+                    meta,
+                )
+                self.lights[key] = acc
+                self.hk_bridge.add_accessory(acc)
+                added_any = True
+                self.record_event(f"Added light '{acc.display_name}' ({device.ieee}) to Apple HomeKit!")
+                if notify_mdns:
+                    self.loop.create_task(acc.configure_and_poll())
+
+            if added_any and notify_mdns and self.hk_driver.advertiser is not None:
+                self.hk_driver.state.increment_config_version()
+                self.hk_driver.async_persist()
+                self.hk_driver.async_update_advertisement()
             return
 
-        for idx, ep in enumerate(light_eps):
-            key = f"{device.ieee}:{ep.endpoint_id}"
-            if key in self.lights:
-                acc = self.lights[key]
-                acc.rebind_endpoint(device, ep)
-                self.loop.create_task(acc.configure_and_poll())
-                continue
-
-            model_hint = str(getattr(device, "model", "") or "").strip()
-            light_num = len(self.lights) + 1
-            if "TRADFRI" in model_hint.upper() or "ICPSHC" in model_hint.upper():
-                default_name = f"IKEA Light {light_num}"
-            elif model_hint:
-                default_name = f"{model_hint[:20]} {light_num}"
-            else:
-                default_name = f"Smart Light {light_num}"
-            if len(light_eps) > 1:
-                default_name = f"{default_name} ({idx + 1})"
-
-            meta = self.store.ensure_device(key, default_name)
-            acc = ZigbeeLightAccessory(
-                self.hk_driver,
-                self,
-                key,
-                device,
-                ep,
-                meta,
+        # Check if device is a switch/remote (OnOff or LevelControl in out_clusters)
+        remote_eps = [
+            ep
+            for ep_id, ep in sorted(device.endpoints.items())
+            if ep_id not in (0, 242)
+            and (
+                OnOff.cluster_id in getattr(ep, "out_clusters", {})
+                or LevelControl.cluster_id in getattr(ep, "out_clusters", {})
             )
-            self.lights[key] = acc
-            self.hk_bridge.add_accessory(acc)
-            added_any = True
-            self.record_event(f"Added light '{acc.display_name}' ({device.ieee}) to Apple HomeKit!")
-            if notify_mdns:
-                self.loop.create_task(acc.configure_and_poll())
+        ]
+        if remote_eps:
+            rkey = str(device.ieee)
+            model_raw = str(getattr(device, "model", "") or "").strip()
+            if rkey in self.remotes:
+                rem = self.remotes[rkey]
+                rem.zigpy_device = device
+                if is_new:
+                    self.loop.create_task(rem.configure_remote())
+                return
 
-        if added_any and notify_mdns and self.hk_driver.advertiser is not None:
-            self.hk_driver.state.increment_config_version()
-            self.hk_driver.async_persist()
-            self.hk_driver.async_update_advertisement()
+            remote_num = len(self.remotes) + 1
+            if model_raw == "09B9" or "BILRESA" in model_raw.upper():
+                default_rname = f"BILRESA Remote {remote_num}"
+            else:
+                default_rname = f"IKEA Remote {remote_num}"
+
+            rmeta = self.store.ensure_remote(rkey, default_rname)
+            rem = ZigbeeRemoteDevice(self, rkey, device, rmeta)
+            self.remotes[rkey] = rem
+            self.record_event(f"Paired remote '{rem.name}' ({device.ieee})!")
+            if is_new:
+                self.loop.create_task(rem.configure_remote())
+
+    # -----------------------------------------------------------------------
+    # Incoming Remote Button Decoding (BILRESA single, double, hold/release)
+    # -----------------------------------------------------------------------
+
+    def sorted_lights(self) -> list[ZigbeeLightAccessory]:
+        return sorted(self.lights.values(), key=lambda x: x.aid)
+
+    def resolve_target_lights(self, target_spec: str) -> list[ZigbeeLightAccessory]:
+        ordered = self.sorted_lights()
+        if not ordered or target_spec == "none":
+            return []
+        if target_spec == "all":
+            return ordered
+        if target_spec == "auto_1":
+            return [ordered[0]]
+        if target_spec == "auto_2":
+            return [ordered[1]] if len(ordered) >= 2 else [ordered[0]]
+        found = self.lights.get(target_spec)
+        return [found] if found else ordered
+
+    def handle_raw_zcl_message(
+        self,
+        device: Any,
+        cluster_id: int,
+        src_ep: int,
+        raw_bytes: bytes,
+    ) -> None:
+        if getattr(device, "nwk", 0) == 0x0000 or src_ep in (0, 242):
+            return
+        rkey = str(device.ieee)
+        rem = self.remotes.get(rkey)
+        if rem is None:
+            return
+
+        try:
+            hdr, payload = foundation.ZCLHeader.deserialize(raw_bytes)
+        except Exception:
+            return
+
+        if not hdr.frame_control.is_cluster:
+            return
+
+        # Deduplicate mesh/multicast repeats within 1.8s
+        now = time.monotonic()
+        if len(self._dedup_tsn) > 128:
+            cutoff = now - 5.0
+            self._dedup_tsn = {k: v for k, v in self._dedup_tsn.items() if v > cutoff}
+        dedup_key = (rkey, cluster_id, int(hdr.tsn))
+        if now - self._dedup_tsn.get(dedup_key, 0.0) < 1.8:
+            return
+        self._dedup_tsn[dedup_key] = now
+
+        cmd_id = int(hdr.command_id)
+        action: str | None = None
+
+        if cluster_id == OnOff.cluster_id:
+            if cmd_id in (0x01, 0x42):
+                action = "on"
+            elif cmd_id in (0x00, 0x40):
+                action = "off"
+            elif cmd_id == 0x02:
+                action = "toggle"
+        elif cluster_id == Scenes.cluster_id:
+            # IKEA BILRESA double-press emits Scenes command 0x07 (tradfriArrowSingle)
+            # payload uint16 == 257 -> off_double (bottom 2x), 256 -> on_double (top 2x)
+            if cmd_id == 0x07 and len(payload) >= 2:
+                val = int.from_bytes(payload[:2], "little")
+                if val == 2:
+                    return
+                action = "off_double" if val == 257 else "on_double"
+        elif cluster_id == LevelControl.cluster_id:
+            if cmd_id in (0x01, 0x05) and len(payload) >= 1:
+                move_mode = payload[0]
+                action = "hold_up" if move_mode == 0 else "hold_down"
+            elif cmd_id in (0x02, 0x06) and len(payload) >= 1:
+                step_mode = payload[0]
+                action = "step_up" if step_mode == 0 else "step_down"
+            elif cmd_id in (0x03, 0x07):
+                action = "release"
+
+        if action:
+            self.loop.create_task(self._execute_remote_action(rem, action))
+
+    async def _execute_remote_action(self, rem: ZigbeeRemoteDevice, action: str) -> None:
+        rem.last_action = action
+        rem.last_action_time = time.strftime("%H:%M:%S")
+        self.record_event(f"{rem.name}: {action}")
+
+        if action == "hold_up":
+            rem.start_dimming(+1)
+            return
+        if action == "hold_down":
+            rem.start_dimming(-1)
+            return
+        if action == "release":
+            rem.stop_dimming()
+            return
+
+        rem.stop_dimming()
+
+        if action in ("on", "off", "toggle"):
+            targets = self.resolve_target_lights(rem.single_target)
+            if not targets:
+                return
+            if action == "toggle":
+                want_on = not any(l.is_on for l in targets)
+            else:
+                want_on = action == "on"
+            await asyncio.gather(
+                *(l.apply_state(on=want_on, notify_hk=True) for l in targets),
+                return_exceptions=True,
+            )
+        elif action == "on_double":
+            targets = self.resolve_target_lights(rem.double_on_target)
+            if not targets:
+                return
+            want_on = not any(l.is_on for l in targets)
+            await asyncio.gather(
+                *(l.apply_state(on=want_on, notify_hk=True) for l in targets),
+                return_exceptions=True,
+            )
+        elif action == "off_double":
+            targets = self.resolve_target_lights(rem.double_off_target)
+            if not targets:
+                return
+            want_on = not any(l.is_on for l in targets)
+            await asyncio.gather(
+                *(l.apply_state(on=want_on, notify_hk=True) for l in targets),
+                return_exceptions=True,
+            )
+        elif action in ("step_up", "step_down"):
+            delta = 15 if action == "step_up" else -15
+            targets = [l for l in self.resolve_target_lights(rem.single_target) if l.has_brightness]
+            await asyncio.gather(
+                *(
+                    l.apply_state(brightness=max(3, min(100, l.brightness + delta)), notify_hk=True)
+                    for l in targets
+                ),
+                return_exceptions=True,
+            )
 
     async def permit_join(self, duration_s: int = 180) -> None:
         if not self.zb_app or not self.radio_ready:
@@ -688,9 +985,7 @@ class ZigbeeHomeKitController:
         duration_s = max(15, min(254, int(duration_s)))
         await self.zb_app.permit(duration_s)
         self.permit_join_until = time.time() + duration_s
-        self.record_event(
-            f"Pairing mode OPEN for {duration_s}s — hold paperclip in TRADFRI reset pinhole for 5s!"
-        )
+        self.record_event(f"Pairing mode OPEN for {duration_s}s!")
 
     def get_qr_svg(self) -> str:
         if not self.hk_bridge:
@@ -715,6 +1010,8 @@ class ZigbeeHomeKitController:
         app.router.add_post("/api/light/identify", self._handle_light_identify)
         app.router.add_post("/api/light/rename", self._handle_light_rename)
         app.router.add_post("/api/light/remove", self._handle_light_remove)
+        app.router.add_post("/api/remote/config", self._handle_remote_config)
+        app.router.add_post("/api/remote/remove", self._handle_remote_remove)
         app.router.add_post("/api/toggle-all", self._handle_toggle_all)
         app.router.add_get("/api/toggle-all", self._handle_toggle_all)
         app.router.add_post("/api/homekit/reset", self._handle_homekit_reset)
@@ -758,7 +1055,8 @@ class ZigbeeHomeKitController:
                 "zigbee": net_info,
                 "homekit": hk_info,
                 "permit_join_remaining": permit_remaining,
-                "lights": [l.to_dict() for l in sorted(self.lights.values(), key=lambda x: x.aid)],
+                "lights": [l.to_dict() for l in self.sorted_lights()],
+                "remotes": [r.to_dict() for r in self.remotes.values()],
                 "events": self.events,
             }
         )
@@ -830,6 +1128,37 @@ class ZigbeeHomeKitController:
             self.hk_driver.async_update_advertisement()
         return web.json_response({"ok": True})
 
+    async def _handle_remote_config(self, request: web.Request) -> web.Response:
+        body = await request.json()
+        key = body.get("key", "")
+        rem = self.remotes.get(key)
+        if not rem:
+            raise web.HTTPNotFound(text="Remote not found")
+        updates: dict[str, Any] = {}
+        if "name" in body and str(body["name"]).strip():
+            rem.name = str(body["name"]).strip()[:48]
+            updates["name"] = rem.name
+        for field in ("single_target", "double_on_target", "double_off_target"):
+            if field in body:
+                val = str(body[field])
+                setattr(rem, field, val)
+                updates[field] = val
+        if updates:
+            self.store.update(key, **updates)
+            self.record_event(f"Updated button mapping for '{rem.name}'")
+        return web.json_response({"ok": True, "remote": rem.to_dict()})
+
+    async def _handle_remote_remove(self, request: web.Request) -> web.Response:
+        body = await request.json()
+        key = body.get("key", "")
+        rem = self.remotes.get(key)
+        if not rem or not self.zb_app:
+            raise web.HTTPNotFound(text="Remote not found")
+        rem.stop_dimming()
+        await self.zb_app.remove(rem.zigpy_device.ieee)
+        self.remotes.pop(key, None)
+        return web.json_response({"ok": True})
+
     async def _handle_toggle_all(self, request: web.Request) -> web.Response:
         if not self.lights:
             return web.json_response({"ok": True, "count": 0})
@@ -853,6 +1182,8 @@ class ZigbeeHomeKitController:
 
     async def shutdown(self) -> None:
         logger.info("Shutting down Zigbee + HomeKit bridge...")
+        for rem in self.remotes.values():
+            rem.stop_dimming()
         if self.hk_driver is not None:
             try:
                 await self.hk_driver.async_stop()
@@ -885,7 +1216,7 @@ body {
   min-height: 100vh;
   padding: 24px 16px 48px;
 }
-.wrap { max-width: 780px; margin: 0 auto; display: flex; flex-direction: column; gap: 18px; }
+.wrap { max-width: 820px; margin: 0 auto; display: flex; flex-direction: column; gap: 18px; }
 .header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; }
 .header h1 { font-size: 1.45rem; font-weight: 700; color: #fff; }
 .badge {
@@ -895,7 +1226,7 @@ body {
 }
 .badge.warn { background: rgba(245, 158, 11, 0.16); color: #fbbf24; border-color: rgba(251, 191, 36, 0.3); }
 .dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
-.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(310px, 1fr)); gap: 18px; }
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 18px; }
 .card {
   background: rgba(255, 255, 255, 0.055);
   backdrop-filter: blur(12px);
@@ -905,7 +1236,7 @@ body {
   box-shadow: 0 8px 30px rgba(0, 0, 0, 0.25);
 }
 .card h2 { font-size: 1.05rem; color: #fff; margin-bottom: 8px; display: flex; align-items: center; justify-content: space-between; }
-.sub { font-size: 0.86rem; color: #9ca3af; line-height: 1.45; margin-bottom: 14px; }
+.sub { font-size: 0.85rem; color: #9ca3af; line-height: 1.45; margin-bottom: 12px; }
 .qr-box {
   display: flex; align-items: center; gap: 18px; flex-wrap: wrap;
   background: rgba(0, 0, 0, 0.22); padding: 14px; border-radius: 14px;
@@ -923,16 +1254,17 @@ body {
 }
 .btn:hover { opacity: 0.92; }
 .btn:active { transform: scale(0.98); }
-.btn.green { background: #10b981; }
+.btn.green { background: #10b981; width: 100%; margin-top: 6px; }
 .btn.ghost { background: rgba(255,255,255,0.09); color: #d1d5db; font-size: 0.8rem; padding: 7px 12px; }
 .btn.danger { background: rgba(239, 68, 68, 0.18); color: #fca5a5; font-size: 0.78rem; padding: 6px 11px; }
-.steps { font-size: 0.84rem; color: #cbd5e1; padding-left: 18px; line-height: 1.6; margin-bottom: 14px; }
+.guide-box { background: rgba(0,0,0,0.2); border-radius: 11px; padding: 10px 12px; margin-bottom: 10px; font-size: 0.81rem; color: #cbd5e1; line-height: 1.5; }
+.guide-box b { color: #fff; }
 .light-list { display: flex; flex-direction: column; gap: 12px; }
 .light-row {
   background: rgba(0, 0, 0, 0.22); border: 1px solid rgba(255,255,255,0.08);
   border-radius: 14px; padding: 14px 16px; display: flex; flex-direction: column; gap: 10px;
 }
-.light-top { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+.light-top { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
 .light-name { font-weight: 600; font-size: 1rem; color: #fff; }
 .light-meta { font-size: 0.76rem; color: #9ca3af; }
 .light-actions { display: flex; align-items: center; gap: 8px; }
@@ -945,7 +1277,13 @@ body {
 .slider-row { display: flex; align-items: center; gap: 12px; }
 .slider-row input[type=range] { flex: 1; accent-color: #fbbf24; cursor: pointer; }
 .bri-val { width: 42px; text-align: right; font-size: 0.85rem; color: #d1d5db; font-variant-numeric: tabular-nums; }
-.empty { text-align: center; padding: 24px 12px; color: #9ca3af; font-size: 0.9rem; }
+.map-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; margin-top: 4px; }
+.map-item label { display: block; font-size: 0.74rem; color: #9ca3af; margin-bottom: 4px; }
+.map-item select {
+  width: 100%; padding: 7px 9px; border-radius: 9px;
+  background: #1f2937; color: #f3f4f6; border: 1px solid rgba(255,255,255,0.15); font-size: 0.83rem;
+}
+.empty { text-align: center; padding: 20px 12px; color: #9ca3af; font-size: 0.88rem; }
 .events { font-family: ui-monospace, SFMono-Regular, monospace; font-size: 0.78rem; color: #9ca3af; max-height: 150px; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; }
 </style>
 </head>
@@ -953,7 +1291,7 @@ body {
 <div class="wrap">
   <div class="header">
     <div>
-      <h1>Beryl AX · IKEA Lights &amp; HomeKit</h1>
+      <h1>Beryl AX · IKEA Lights, BILRESA &amp; HomeKit</h1>
       <div class="sub" id="radioSub" style="margin:2px 0 0">Connecting to Sonoff Dongle Plus MG24...</div>
     </div>
     <div class="badge" id="radioBadge"><span class="dot"></span><span id="radioStatus">Starting...</span></div>
@@ -962,14 +1300,20 @@ body {
   <div class="grid">
     <div class="card">
       <h2>
-        <span>1. Pair IKEA TRÅDFRI Driver</span>
+        <span>1. Pair IKEA Drivers &amp; BILRESA</span>
         <span class="badge warn" id="permitBadge" style="display:none"></span>
       </h2>
-      <ol class="steps">
-        <li>Click <b>Start Pairing (180s)</b> below.</li>
-        <li>Use a paperclip to press &amp; hold the tiny <b>Reset pinhole</b> on your IKEA TRÅDFRI Wireless Driver for <b>~5 seconds</b> until the connected lights pulse/flash.</li>
-        <li>Keep watching below — the driver will appear automatically within ~15 seconds!</li>
-      </ol>
+      <div class="guide-box">
+        <b>TRÅDFRI Wireless Driver (Wardrobe / Kitchen):</b><br>
+        Hold paperclip in tiny <b>Reset pinhole</b> for ~5s until connected lights pulse.
+      </div>
+      <div class="guide-box">
+        <b>BILRESA Dual-Switch (Hidden Zigbee Mode):</b><br>
+        Open battery cover &rarr; middle pairing button:<br>
+        1) <b>Hold ~10s</b> until amber LED pulses &rarr; release<br>
+        2) <b>Press 4&times; fast</b> (amber blinks fast)<br>
+        3) <b>Press 8&times; fast</b> (LED turns off = joins Zigbee!)
+      </div>
       <button class="btn green" id="permitBtn" onclick="startPermit()">Start Pairing (180s)</button>
     </div>
 
@@ -978,7 +1322,7 @@ body {
         <span>2. Add to Apple Home (iPhone)</span>
         <span class="badge" id="hkBadge">...</span>
       </h2>
-      <p class="sub">Connect your iPhone to your Beryl AX Wi-Fi (<b>may you be happy</b>), open the <b>Apple Home</b> app &rarr; <b>+</b> &rarr; <b>Add Accessory</b>, and scan:</p>
+      <p class="sub">On your iPhone, open <b>Apple Home</b> &rarr; <b>+</b> &rarr; <b>Add Accessory</b> and scan:</p>
       <div class="qr-box">
         <img src="/qr.svg" alt="HomeKit QR">
         <div>
@@ -997,7 +1341,17 @@ body {
       <button class="btn ghost" onclick="toggleAll()">Toggle All</button>
     </h2>
     <div id="lightsContainer" class="light-list">
-      <div class="empty">No IKEA lights paired yet. Click <b>Start Pairing (180s)</b> above and reset your TRÅDFRI driver!</div>
+      <div class="empty">No IKEA lights paired yet. Click <b>Start Pairing (180s)</b> above and reset your TRÅDFRI drivers!</div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>
+      <span>Paired Remotes (<span id="remoteCount">0</span>)</span>
+    </h2>
+    <p class="sub" style="margin-bottom:10px">Single-press controls both lights together (+ hold to dim); double-press Top or Bottom toggles just one light!</p>
+    <div id="remotesContainer" class="light-list">
+      <div class="empty">No BILRESA remote paired yet. Click <b>Start Pairing (180s)</b> and run the 10s &rarr; 4&times; &rarr; 8&times; button sequence!</div>
     </div>
   </div>
 
@@ -1009,6 +1363,7 @@ body {
 
 <script>
 let draggingKey = null;
+let editingSelect = false;
 
 async function api(path, body) {
   const res = await fetch(path, {
@@ -1040,7 +1395,7 @@ async function identifyLight(key) {
 }
 
 async function renameLight(key, currentName) {
-  const name = prompt('Enter new name (also updates Apple Home):', currentName);
+  const name = prompt('Enter new name (e.g. Wardrobe Lights or Kitchen Lights):', currentName);
   if (name && name.trim()) {
     await api('/api/light/rename', {key, name: name.trim()});
     await refresh();
@@ -1050,6 +1405,27 @@ async function renameLight(key, currentName) {
 async function removeLight(key, name) {
   if (confirm('Remove "' + name + '" from Zigbee network?')) {
     await api('/api/light/remove', {key});
+    await refresh();
+  }
+}
+
+async function updateRemote(key, field, value) {
+  editingSelect = false;
+  await api('/api/remote/config', {key, [field]: value});
+  await refresh();
+}
+
+async function renameRemote(key, currentName) {
+  const name = prompt('Enter remote name:', currentName);
+  if (name && name.trim()) {
+    await api('/api/remote/config', {key, name: name.trim()});
+    await refresh();
+  }
+}
+
+async function removeRemote(key, name) {
+  if (confirm('Remove remote "' + name + '"?')) {
+    await api('/api/remote/remove', {key});
     await refresh();
   }
 }
@@ -1068,6 +1444,21 @@ async function resetHomeKit() {
 
 function esc(s) {
   return String(s || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+function buildOptions(lights, selected, includeAutos) {
+  let opts = `<option value="all" ${selected==='all'?'selected':''}>All Lights (Both Together)</option>`;
+  if (includeAutos) {
+    const l1 = lights[0] ? ` (${esc(lights[0].name)})` : '';
+    const l2 = lights[1] ? ` (${esc(lights[1].name)})` : '';
+    opts += `<option value="auto_1" ${selected==='auto_1'?'selected':''}>Light #1 Only${l1}</option>`;
+    opts += `<option value="auto_2" ${selected==='auto_2'?'selected':''}>Light #2 Only${l2}</option>`;
+  }
+  for (const l of lights) {
+    opts += `<option value="${esc(l.key)}" ${selected===l.key?'selected':''}>Only: ${esc(l.name)}</option>`;
+  }
+  opts += `<option value="none" ${selected==='none'?'selected':''}>Do Nothing</option>`;
+  return opts;
 }
 
 async function refresh() {
@@ -1109,7 +1500,7 @@ async function refresh() {
     document.getElementById('lightCount').textContent = d.lights.length;
     const lc = document.getElementById('lightsContainer');
     if (!d.lights.length) {
-      lc.innerHTML = '<div class="empty">No IKEA lights paired yet. Click <b>Start Pairing (180s)</b> above and hold the reset pinhole on your TRÅDFRI driver!</div>';
+      lc.innerHTML = '<div class="empty">No IKEA lights paired yet. Click <b>Start Pairing (180s)</b> above and hold the reset pinhole on your TRÅDFRI drivers!</div>';
     } else if (!draggingKey) {
       lc.innerHTML = d.lights.map(l => `
         <div class="light-row">
@@ -1134,6 +1525,48 @@ async function refresh() {
               onchange="setBrightness('${esc(l.key)}', this.value)">
             <span class="bri-val">${l.brightness}%</span>
           </div>` : ''}
+        </div>
+      `).join('');
+    }
+
+    const remotes = d.remotes || [];
+    document.getElementById('remoteCount').textContent = remotes.length;
+    const rc = document.getElementById('remotesContainer');
+    if (!remotes.length) {
+      rc.innerHTML = '<div class="empty">No BILRESA remote paired yet. Click <b>Start Pairing (180s)</b> and run the 10s &rarr; 4&times; &rarr; 8&times; sequence!</div>';
+    } else if (!editingSelect) {
+      rc.innerHTML = remotes.map(rm => `
+        <div class="light-row">
+          <div class="light-top">
+            <div>
+              <div class="light-name">${esc(rm.name)}</div>
+              <div class="light-meta">${esc(rm.model)} · ${esc(rm.ieee)}${rm.last_action ? ' · Last press: <b>' + esc(rm.last_action) + '</b> (' + esc(rm.last_action_time) + ')' : ''}</div>
+            </div>
+            <div class="light-actions">
+              <button class="btn ghost" onclick="renameRemote('${esc(rm.key)}', '${esc(rm.name)}')">Rename</button>
+              <button class="btn danger" onclick="removeRemote('${esc(rm.key)}', '${esc(rm.name)}')">&times;</button>
+            </div>
+          </div>
+          <div class="map-grid">
+            <div class="map-item">
+              <label>Single Press &amp; Hold-Dim (Top ON / Bottom OFF)</label>
+              <select onfocus="editingSelect=true" onblur="editingSelect=false" onchange="updateRemote('${esc(rm.key)}', 'single_target', this.value)">
+                ${buildOptions(d.lights, rm.single_target, false)}
+              </select>
+            </div>
+            <div class="map-item">
+              <label>Double-Press Top Button (Toggle Individual)</label>
+              <select onfocus="editingSelect=true" onblur="editingSelect=false" onchange="updateRemote('${esc(rm.key)}', 'double_on_target', this.value)">
+                ${buildOptions(d.lights, rm.double_on_target, true)}
+              </select>
+            </div>
+            <div class="map-item">
+              <label>Double-Press Bottom Button (Toggle Individual)</label>
+              <select onfocus="editingSelect=true" onblur="editingSelect=false" onchange="updateRemote('${esc(rm.key)}', 'double_off_target', this.value)">
+                ${buildOptions(d.lights, rm.double_off_target, true)}
+              </select>
+            </div>
+          </div>
         </div>
       `).join('');
     }

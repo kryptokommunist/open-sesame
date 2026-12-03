@@ -48,13 +48,30 @@ No external server, Raspberry Pi, Homebridge, or Apple TV / HomePod is required 
 
 ---
 
-## Pairing IKEA TRÅDFRI Wireless Drivers
+## Pairing IKEA TRÅDFRI Wireless Drivers & BILRESA Remotes
 
+### 1. Pair TRÅDFRI Wireless Drivers (Wardrobe & Kitchen)
 1. Open the dashboard (`http://192.168.8.1:8088` or `http://192.168.0.2:8088`).
 2. Click **Start Pairing (180s)**.
-3. On your powered **IKEA TRÅDFRI Wireless Driver**, insert a paperclip into the tiny **Reset pinhole** and hold for **~5 seconds** until the connected wardrobe/shelf LEDs pulse or flash.
+3. On your powered **IKEA TRÅDFRI Wireless Driver**, insert a paperclip into the tiny **Reset pinhole** and hold for **~5 seconds** until the connected LEDs pulse or flash.
 4. Wait ~10–20 seconds — the driver will appear under **Paired Lights** automatically.
-5. Click **Blink** to verify which physical driver it is, and click **Rename** to name it (e.g., `Wardrobe Lights` or `Shelf Lights`).
+5. Click **Blink** to verify which physical driver it is, and click **Rename** to name them (e.g., `Wardrobe Lights` and `Kitchen Lights`).
+
+### 2. Pair IKEA BILRESA Dual-Switch (`E2489` / `09B9`) in Hidden Zigbee Mode
+Out of the box, BILRESA defaults to Matter-over-Thread. Use IKEA's hidden Zigbee sequence so it joins the Sonoff coordinator directly:
+1. Click **Start Pairing (180s)** on the dashboard and keep the BILRESA near the Sonoff dongle.
+2. Remove the battery cover to expose the middle **pairing button**:
+   - **Step 1 (Factory Reset):** Press and **hold for ~10 seconds** until the red blinking stops and the **amber LED begins pulsing**, then release.
+   - **Step 2 (Touchlink Mode):** Quickly press the button **4 times** (amber LED blinks rapidly).
+   - **Step 3 (Coordinator Zigbee Mode):** Quickly press the button **8 times** (LED turns off — it is now joining Zigbee).
+3. Wait ~10–20 seconds — **BILRESA Remote 1** will appear under **Paired Remotes** on the dashboard!
+
+### Default BILRESA Button Behavior (Customizable in Dashboard)
+- **Single-Press Top (`|`) / Bottom (`O`):** Turns **both** lights (`Wardrobe` + `Kitchen`) **ON / OFF together**
+- **Hold Top / Hold Bottom:** Smoothly **dims up / down** whichever light(s) are currently ON
+- **Double-Press Top (`||`):** Toggles **Light #1 only** (e.g., `Wardrobe Lights`)
+- **Double-Press Bottom (`OO`):** Toggles **Light #2 only** (e.g., `Kitchen Lights`)
+*(Note: If the BILRESA has been idle in deep sleep, the first press wakes the battery radio up.)*
 
 ---
 
