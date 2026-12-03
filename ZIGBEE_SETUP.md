@@ -105,3 +105,20 @@ ssh root@192.168.0.2 "/etc/init.d/zigbee-homekit restart"
 # View live logs
 ssh root@192.168.0.2 "logread -f | grep -E 'zigbee|chroot'"
 ```
+
+---
+
+## Backup & Restore (Disaster Recovery)
+
+All pairing data lives in `/root/zigbee-data/` (`zigbee.db` including the full coordinator key backup, `homekit.state` with Apple Home pairing keys, and `devices.json` with room names, HomeKit `aid`s, and BILRESA mappings).
+
+Local backups are stored in `backups/` (gitignored because they contain private Zigbee network keys and HomeKit Ed25519 keys).
+
+```bash
+# Pull an atomic live backup (safe while service is running)
+./scripts/backup_zigbee.sh
+
+# Restore after a router factory reset or re-install
+./scripts/backup_zigbee.sh --restore backups/zigbee-backup-latest.tar.gz
+```
+

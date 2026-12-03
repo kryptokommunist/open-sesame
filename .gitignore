@@ -15,9 +15,10 @@ Thumbs.db
 # Logs
 *.log
 
-# Secrets
+# Secrets & Backups (contain Zigbee network keys & HomeKit private pairing keys)
 *.secrets
 gatekeeper.secrets
+backups/
 
 # Claude local settings
 .claude/settings.local.json
