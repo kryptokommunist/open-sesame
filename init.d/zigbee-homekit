@@ -1,0 +1,41 @@
+#!/bin/sh /etc/rc.common
+# Standalone Zigbee -> Apple HomeKit Bridge service for GL-MT3000
+# Location on router: /etc/init.d/zigbee-homekit
+
+START=98
+STOP=12
+
+USE_PROCD=1
+CHROOT_DIR=/root/zigbee-root
+DATA_DIR=/root/zigbee-data
+
+ensure_mounts() {
+    mkdir -p "$DATA_DIR"
+    mkdir -p "$CHROOT_DIR/proc" "$CHROOT_DIR/sys" "$CHROOT_DIR/dev" "$CHROOT_DIR/tmp" "$CHROOT_DIR/data" "$CHROOT_DIR/app"
+
+    grep -q " $CHROOT_DIR/proc " /proc/mounts || mount -t proc proc "$CHROOT_DIR/proc"
+    grep -q " $CHROOT_DIR/sys " /proc/mounts || mount --bind /sys "$CHROOT_DIR/sys"
+    grep -q " $CHROOT_DIR/dev " /proc/mounts || mount --bind /dev "$CHROOT_DIR/dev"
+    grep -q " $CHROOT_DIR/tmp " /proc/mounts || mount --bind /tmp "$CHROOT_DIR/tmp"
+    grep -q " $CHROOT_DIR/data " /proc/mounts || mount --bind "$DATA_DIR" "$CHROOT_DIR/data"
+}
+
+start_service() {
+    logger -t zigbee-homekit "Starting Zigbee + Apple HomeKit bridge"
+    modprobe cp210x 2>/dev/null || true
+    ensure_mounts
+
+    procd_open_instance zigbee-homekit
+    TZ_VAL="$(cat /etc/TZ 2>/dev/null || echo UTC)"
+    procd_set_param env TZ="$TZ_VAL"
+    procd_set_param command /usr/sbin/chroot "$CHROOT_DIR" /usr/bin/python3 -u /app/zigbee_homekit.py
+    procd_set_param respawn ${respawn_threshold:-3600} ${respawn_timeout:-5} ${respawn_retry:-5}
+    procd_set_param stdout 1
+    procd_set_param stderr 1
+    procd_set_param pidfile /var/run/zigbee-homekit.pid
+    procd_close_instance
+}
+
+stop_service() {
+    logger -t zigbee-homekit "Stopping Zigbee + Apple HomeKit bridge"
+}
