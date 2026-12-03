@@ -43,7 +43,7 @@ dst = sqlite3.connect(\"/tmp/zb-backup/zigbee.db\")
 src.backup(dst)
 dst.close()
 src.close()
-for fn in (\"devices.json\", \"homekit.state\"):
+for fn in (\"devices.json\", \"settings.json\", \"homekit.state\"):
     p = f\"/data/{fn}\"
     if os.path.exists(p):
         shutil.copy2(p, f\"/tmp/zb-backup/{fn}\")

@@ -69,9 +69,26 @@ Out of the box, BILRESA defaults to Matter-over-Thread. Use IKEA's hidden Zigbee
 ### Default BILRESA Button Behavior (Customizable in Dashboard)
 - **Single-Press Top (`|`) / Bottom (`O`):** Turns **both** lights (`Wardrobe` + `Kitchen`) **ON / OFF together**
 - **Hold Top / Hold Bottom:** Smoothly **dims up / down** whichever light(s) are currently ON
-- **Double-Press Top (`||`):** Toggles **Light #1 only** (e.g., `Wardrobe Lights`)
-- **Double-Press Bottom (`OO`):** Toggles **Light #2 only** (e.g., `Kitchen Lights`)
+- **Double-Press Top (`||`):** Toggles **Light #1 only** (e.g., `living room`)
+- **Double-Press Bottom (`OO`):** Toggles **Light #2 only** (e.g., `kitchen`)
 *(Note: If the BILRESA has been idle in deep sleep, the first press wakes the battery radio up.)*
+
+---
+
+## Circadian Lighting & Sunrise Wake-Up Light
+
+### Circadian Lighting (Home Assistant `Adaptive Lighting` Model)
+- Computes daily astronomical `sunrise`, `solar_noon`, `sunset`, and `solar_midnight` offline via NOAA solar equations, with a configurable **Earliest Sunset** winter clamp (default `18:30`).
+- **Per-light evening floors:** `living room` defaults to `15%`, `kitchen` defaults to `35%`.
+- **Zero-flash turn-on:** Bare turn-on commands (from Apple Home, Siri, BILRESA single/double press, or Web UI) power the driver directly to the current solar target brightness.
+- **Manual override (`take_over_control`):** Adjusting brightness via the Apple Home slider, Siri, BILRESA hold-to-dim, or Web UI pauses Circadian adjustments for that light until it is next turned OFF (or *Manual Override ×* is clicked).
+- **Apple Home Switches:** Exposes **`Circadian Lighting`** and **`Sleep Mode`** (`6%` nightlight) as native switches inside the Apple Home app.
+
+### Sunrise Wake-Up Light (`living room` Wardrobe)
+- Smoothly ramps your `living room` wardrobe driver from a barely-visible `0.4%` ember glow (`zb_level=1`) up to peak brightness along a perceptual curve ($p^{2.2}$) using full 1–254 hardware PWM transitions, finishing right at your configured **Wake-Up Time**.
+- Synced two-way with the **`Sunrise Alarm`** switch inside Apple Home (so you can arm/disarm via Siri or Control Center).
+- Pressing OFF on your BILRESA remote or Apple Home during a sunrise immediately cancels it for that morning.
+- Includes a **Test 60s Sunrise Demo** button on the `:8088` dashboard.
 
 ---
 
